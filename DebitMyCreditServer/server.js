@@ -2272,7 +2272,7 @@ app.post("/connect/simplefin", authRequired, async (req, res, next) => {
       const result = await pool.request()
         .input("userID", sql.UniqueIdentifier, userID)
         .query(`
-          SELECT internalID AS id, externalID, name, bank, accountSource, accountNumber, availableBalance, balance, accountType, balanceDate, createdAt, updatedAt
+          SELECT internalID, externalID, name, bank, accountSource, accountNumber, availableBalance, balance, accountType, balanceDate, createdAt, updatedAt
           FROM Accounts
           WHERE userID = @userID AND accountSource = 'SimpleFIN'
           ORDER BY createdAt DESC
@@ -2285,6 +2285,34 @@ app.post("/connect/simplefin", authRequired, async (req, res, next) => {
     next(err);
   }
 });
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 // Disconnect a User's SimpleFIN account
 app.post("/disconnect/simplefin", async (req, res, next) => {
