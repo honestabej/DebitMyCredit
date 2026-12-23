@@ -271,7 +271,7 @@ async function syncSimpleFinDataForUser(user) {
 
           // Extract the account number from the name
           const match = account.name.match(/\((\d+)\)/);
-          const accountNumber = match ? match[1] : null;
+          const accountNumber = match ? match[1].slice(-4) : null;
           const cleanedName = account.name.replace(/\s*\(\d+\)/, "").trim();
           accountInternalID = uuidv4();
 
