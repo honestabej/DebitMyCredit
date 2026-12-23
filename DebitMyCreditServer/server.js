@@ -199,6 +199,17 @@ async function queryWithRetry(callback, options = {}) {
   throw lastError;
 }
 
+// Returns the URL only if it is https and belongs to SimpleFIN, otherwise returns null
+function parseSimpleFinUrl(value) {
+  try {
+    const url = new URL(String(value).trim());
+    const isSimpleFin = url.hostname === "simplefin.org" || url.hostname.endsWith(".simplefin.org");
+    return url.protocol === "https:" && isSimpleFin ? String(value).trim() : null;
+  } catch {
+    return null; // Not a URL at all
+  }
+}
+
 // Shared function to sync SimpleFIN data for a single user
 async function syncSimpleFinDataForUser(user) {
   // Decrypt the accessURL
@@ -2021,9 +2032,14 @@ app.post("/register", async (req, res, next) => {
           VALUES (@id, @standardizedEmail, @passwordHash)
         `);
 
+      // When a user registers, they won't have SimpleFIN or LunhFlow connections, so set that in the response
+      const user = newUser.recordset[0]
+      user.simpleFINConnected = false
+      user.lunchFlowConnected = false
+
       return { 
         emailExists: false,
-        user: newUser.recordset[0]
+        user
       };
     });
 
@@ -2067,7 +2083,7 @@ app.post("/signin", async (req, res, next) => {
       const userQuery = await pool.request()
         .input("standardizedEmail", sql.VarChar(255), standardizedEmail)
         .query(`
-          SELECT id, email, createdAt, updatedAt, passwordHash
+          SELECT id, email, createdAt, updatedAt, passwordHash, simpleFinAccessURLData, lunchFlowAPIKeyData
           FROM Users
           WHERE email = @standardizedEmail
         `);
@@ -2081,12 +2097,19 @@ app.post("/signin", async (req, res, next) => {
       const user = userQuery.recordset[0];
       const valid = await bcrypt.compare(password, user.passwordHash);
 
+      // Retrun invalid if password isincorrect
       if (!valid) {
         return { found: true, valid: false };
       }
 
-      // Remove password hash before returning
+      // Check for existing SimpleFIN/LunchFlow credentials
+      user.simpleFINConnected = user.simpleFinAccessURLData != null
+      user.lunchFlowConnected = user.lunchFlowAPIKeyData != null
+
+      // Remove sensitive data
       delete user.passwordHash;
+      delete user.simpleFinAccessURLData
+      delete user.lunchFlowAPIKeyData
 
       return {
         found: true,
@@ -2116,177 +2139,155 @@ app.post("/signin", async (req, res, next) => {
   }
 });
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// Connect the User's SimpleFin account
-app.post("/connect-simplefin", async (req, res, next) => {
+// Update the user email/password
+app.post("/update/user", authRequired, async (req, res, next) => {
   try {
-    // Get id and token from user
-    const { userID, credential } = req.body;
-    if (!userID || !credential) return res.status(400).json({
-      success: false,
-      message: "userID and setup token required",
-      accounts: null
-    });
+    const userID = req.user.id;
+    const { newEmail, newPassword } = req.body;
 
-    // Decode setup token into claim url
-    let claimUrl;
-    try {
-      claimUrl = Buffer.from(credential, "base64").toString("utf-8");
-    } catch {
-      return res.status(400).json({
+    // Check that info was provided to update
+    if (!newEmail && !newPassword) {
+      return res.status(400).json({ 
         success: false,
-        message: "Invalid setup token format",
-        accounts: null
+        message: "No user account info to update" 
       });
     }
 
-    // Get access url
+    // If a password was provided, hash it before sending to DB
+    let hashedPassword = null;
+    if (newPassword) {
+      hashedPassword = await hashPassword(newPassword);
+    }
+
+    // Build SET clause to only set the info that was provided
+    const setClauses = ["updatedAt = SYSUTCDATETIME()"];
+    if (newEmail) setClauses.push("email = @email");
+    if (hashedPassword) setClauses.push("passwordHash = @passwordHash");
+
+    const stats = await queryWithRetry(async (pool) => {
+      const request = pool.request()
+        .input("userID", sql.UniqueIdentifier, userID);
+      if (newEmail) request.input("email", sql.VarChar(255), newEmail);
+      if (hashedPassword) request.input("passwordHash", sql.VarChar(255), hashedPassword);
+      const result = await request.query(`
+          UPDATE Users
+          SET ${setClauses.join(", ")}
+          OUTPUT INSERTED.updatedAt
+          WHERE id = @userID
+        `);
+      return result.recordset;
+    });
+
+    res.json({
+      success: true,
+      message: "User account info updated successfully",
+      updatedAt: stats[0]?.updatedAt ?? null
+    });
+  } catch (err) {
+    // SQL Server's "must be unique" errors: another user already has this email
+    if (err.number === 2627 || err.number === 2601) {
+      return res.status(409).json({ success: false, message: "Email already exists" });
+    }
+    next(err);
+  }
+});
+
+// Get a SimpleFIN setup token from the user, claim it for an access URL, save that, and return the connected accounts
+app.post("/connect/simplefin", authRequired, async (req, res, next) => {
+  try {
+    const userID = req.user.id;
+    const { setupToken } = req.body;
+
+    // Decode the setup token and make sure it really is a SimpleFIN URL
+    const claimUrl = parseSimpleFinUrl(Buffer.from(String(setupToken ?? ""), "base64").toString("utf-8"));
+    if (!claimUrl) {
+      return res.status(400).json({ success: false, message: "That doesn't look like a valid SimpleFIN setup token" });
+    }
+
+    // Check the user exists. This also wakes up the DB BEFORE the one-time token gets used
+    const userExists = await queryWithRetry(async (pool) => {
+      const result = await pool.request()
+        .input("userID", sql.UniqueIdentifier, userID)
+        .query(`SELECT id FROM Users WHERE id = @userID`);
+      return result.recordset.length > 0;
+    });
+    if (!userExists) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+
+    // Trade the setup token for the access URL. This only works once per token
     let accessUrl;
     try {
-      const claimResponse = await axios.post(claimUrl);
-      accessUrl = claimResponse.data;
-
-      if (!accessUrl || typeof accessUrl !== "string") {
-        throw new Error("Invalid claim response");
-      } 
+      const claimResponse = await axios.post(claimUrl, null, { timeout: 30000, maxRedirects: 0 });
+      accessUrl = parseSimpleFinUrl(claimResponse.data);
     } catch (err) {
-      return res.status(400).json({
-        success: false,
-        message: "Failed to claim SimpleFIN token (may be expired or already used)",
-        accounts: null
-      });
-    }
-
-    // Fetch user's connected accounts from SimpleFIN
-    let accounts;
-    try {
-      const accountResponse = await axios.get(`${accessUrl}/accounts`);
-      accounts = accountResponse.data.accounts;
-    } catch (err) {
-      return res.status(500).json({
-        success: false,
-        message: "Failed to fetch accounts from SimpleFIN",
-        accounts: null
-      });
-    }
-
-    // Encrypt the access url before storing it in the database
-    const accessEnc = encrypt(accessUrl);
-
-    // Wrap ALL database operations (including transaction) in the retry wrapper
-    const userAccounts = await queryWithRetry(async (pool) => {
-      // Begin transaction
-      const transaction = new sql.Transaction(pool);
-      await transaction.begin();
-
-      try {
-        // Store access URL in Users table
-        await new sql.Request(transaction)
-          .input("userID", sql.UniqueIdentifier, userID)
-          .input("data", sql.VarChar(sql.MAX), accessEnc.data)
-          .input("iv", sql.VarChar(32), accessEnc.iv)
-          .input("tag", sql.VarChar(32), accessEnc.tag)
-          .query(`
-            UPDATE Users
-            SET simpleFinAccessURLData = @data,
-                simpleFinAccessURLIV = @iv,
-                simpleFinAccessURLTag = @tag,
-                updatedAt = SYSUTCDATETIME()
-            WHERE id = @userID
-          `);
-
-        // Upsert accounts (MERGE on externalID + userID to support multiple users connecting to the same bank account)
-        for (const account of accounts) {
-          // Format the balance-date correctly
-          const balanceDate = account["balance-date"]
-            ? new Date(account["balance-date"] * 1000)
-            : null;
-
-          // Extract the account number from the name
-          const match = account.name.match(/\((\d+)\)/);
-          const accountNumber = match ? match[1] : null;
-          const cleanedName = account.name.replace(/\s*\(\d+\)/, "").trim();
-
-          await new sql.Request(transaction)
-            .input("externalID", sql.VarChar(100), account.id)
-            .input("userID", sql.UniqueIdentifier, userID)
-            .input("name", sql.NVarChar(255), cleanedName)
-            .input("bank", sql.NVarChar(255), account.org?.name || null)
-            .input("accountNumber", sql.Char(6), accountNumber)
-            .input("availableBalance", sql.Decimal(18, 2), parseFloat(account["available-balance"]) || 0)
-            .input("balance", sql.Decimal(18, 2), parseFloat(account["balance"]) || 0)
-            .input("balanceDate", sql.DateTimeOffset, balanceDate)
-            .query(`
-              MERGE Accounts WITH (HOLDLOCK) AS target
-              USING (SELECT @externalID AS externalID, @userID AS userID) AS source
-                ON target.externalID = source.externalID AND target.userID = source.userID
-              WHEN MATCHED THEN
-                UPDATE SET
-                  bank = @bank,
-                  accountNumber = @accountNumber,
-                  availableBalance = @availableBalance,
-                  balance = @balance,
-                  balanceDate = @balanceDate,
-                  updatedAt = SYSUTCDATETIME()
-              WHEN NOT MATCHED THEN
-                INSERT (internalID, externalID, userID, name, bank, accountSource, accountNumber, availableBalance, balance, balanceDate, accountType, createdAt, updatedAt)
-                VALUES (NEWID(), @externalID, @userID, @name, @bank, 'SimpleFIN', @accountNumber, @availableBalance, @balance, @balanceDate, '-', SYSUTCDATETIME(), SYSUTCDATETIME());
-            `);
-        }
-
-        await transaction.commit();
-
-        // After all updates, fetch all accounts for this user
-        const result = await pool.request()
-            .input("userID", sql.UniqueIdentifier, userID)
-            .query(`SELECT 
-              internalID AS id, externalID, name, bank, accountSource, accountNumber, availableBalance, balance, accountType, balanceDate, createdAt 
-              FROM Accounts WHERE userID = @userID AND accountSource = 'SimpleFIN'`);
-
-        // Return the accounts data
-        return result.recordset;
-
-      } catch (dbErr) {
-        await transaction.rollback();
-        throw dbErr;
+      console.error("[SimpleFIN] Claim failed:", err.message);
+      // If this token was already used, alert the user
+      if (err.response?.status === 403) {
+        return res.status(400).json({
+          success: false,
+          message: "This setup token is invalid or was already used. If you didn't use it, disable it on SimpleFIN's website, then create a new one"
+        });
       }
+    }
+    if (!accessUrl) {
+      return res.status(502).json({ success: false, message: "Could not connect to SimpleFIN, please try again with a new setup token" });
+    }
+
+    // Save the encrypted access URL right away, so nothing that fails after this can lose it
+    const accessEnc = encrypt(accessUrl);
+    await queryWithRetry(async (pool) => {
+      await pool.request()
+        .input("userID", sql.UniqueIdentifier, userID)
+        .input("data", sql.VarChar(sql.MAX), accessEnc.data)
+        .input("iv", sql.VarChar(32), accessEnc.iv)
+        .input("tag", sql.VarChar(32), accessEnc.tag)
+        .query(`
+          UPDATE Users
+          SET simpleFinAccessURLData = @data,
+              simpleFinAccessURLIV = @iv,
+              simpleFinAccessURLTag = @tag,
+              updatedAt = SYSUTCDATETIME()
+          WHERE id = @userID
+        `);
     });
 
-    // Send response OUTSIDE the wrapper
-    return res.json({
-      success: true,
-      message: "SimpleFIN connected successfully",
-      accounts: userAccounts
+    // Pull in the accounts and transactions using the same sync function as everywhere else
+    let message = "SimpleFIN connected successfully";
+    try {
+      await syncSimpleFinDataForUser({
+        id: userID,
+        simpleFinAccessURLData: accessEnc.data,
+        simpleFinAccessURLIV: accessEnc.iv,
+        simpleFinAccessURLTag: accessEnc.tag
+      });
+    } catch (err) {
+      // Still connected at this point, so the next sync will try again
+      console.error("[SimpleFIN] First sync failed:", err.message);
+      message = "SimpleFIN connected, but your accounts couldn't be loaded yet. Try syncing again in a few minutes";
+    }
+
+    // 6. Return the user's SimpleFIN accounts
+    const accounts = await queryWithRetry(async (pool) => {
+      const result = await pool.request()
+        .input("userID", sql.UniqueIdentifier, userID)
+        .query(`
+          SELECT internalID AS id, externalID, name, bank, accountSource, accountNumber, availableBalance, balance, accountType, balanceDate, createdAt, updatedAt
+          FROM Accounts
+          WHERE userID = @userID AND accountSource = 'SimpleFIN'
+          ORDER BY createdAt DESC
+        `);
+      return result.recordset;
     });
 
+    res.json({ success: true, message, accounts });
   } catch (err) {
     next(err);
-  } 
+  }
 });
 
 // Disconnect a User's SimpleFIN account
-app.post("/disconnect-simplefin", async (req, res, next) => {
+app.post("/disconnect/simplefin", async (req, res, next) => {
   try {
     // Get id and token from user
     const { userID } = req.body;
@@ -2935,53 +2936,7 @@ app.get("/accounts", authRequired, async (req, res, next) => {
   }
 });
 
-app.post("/update/user", authRequired, async (req, res, next) => {
-  try {
-    const userID = req.user.id;
-    const { newEmail, newPassword } = req.body;
 
-    // Check that info was provided to update
-    if (!newEmail && !newPassword) {
-      return res.status(400).json({ 
-        success: false,
-        message: "No user account info to update" 
-      });
-    }
-
-    // If a password was provided, hash it before sending to DB
-    let hashedPassword = null;
-    if (newPassword) {
-      hashedPassword = await hashPassword(newPassword);
-    }
-
-    // Build SET clause to only set the info that was provided
-    const setClauses = ["updatedAt = SYSUTCDATETIME()"];
-    if (newEmail) setClauses.push("email = @email");
-    if (hashedPassword) setClauses.push("passwordHash = @passwordHash");
-
-    const stats = await queryWithRetry(async (pool) => {
-      const request = pool.request()
-        .input("userID", sql.UniqueIdentifier, userID);
-      if (newEmail) request.input("email", sql.VarChar(255), newEmail);
-      if (hashedPassword) request.input("passwordHash", sql.VarChar(255), hashedPassword);
-      const result = await request.query(`
-          UPDATE Users
-          SET ${setClauses.join(", ")}
-          OUTPUT INSERTED.updatedAt
-          WHERE id = @userID
-        `);
-      return result.recordset;
-    });
-
-    res.json({
-      success: true,
-      message: "User account info updated successfully",
-      updatedAt: stats[0]?.updatedAt ?? null
-    });
-  } catch (err) {
-    next(err);
-  }
-});
 
 app.post("/update/accounts", authRequired, async (req, res, next) => {
   try {
